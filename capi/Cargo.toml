@@ -1,0 +1,17 @@
+[package]
+name = "twinvq-capi"
+version = "2026.1.4"
+edition = "2021"
+rust-version = "1.70"
+authors = ["Philippe TEMESI"]
+description = "C API for the twinvq VQF encoder/decoder"
+license = "LGPL-2.1-or-later"
+publish = false
+
+[lib]
+name = "twinvq"
+crate-type = ["cdylib"]
+
+[dependencies]
+twinvq_core = { package = "twinvq", path = "..", default-features = false, features = ["full"] }
+rayon = "1.10"

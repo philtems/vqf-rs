@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DecodeStatus","EncodePhase","Error"],"fn":["decode_vqf","encode_vqf","encode_vqf_planar"],"struct":["DecodedAudio","DecodedFrame","EncodeProgress","TwinVqConfig","TwinVqDecoder","VqfEncoder","VqfEncoderConfig","VqfInfo","VqfMetadata","VqfReader"],"type":["Result"]};

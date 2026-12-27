@@ -1,0 +1,1159 @@
+================================================================================
+TWINVQ / VQF RUST ENCODER — CURRENT STATE AND ROADMAP
+================================================================================
+
+Version: 2026.1.04 (2026)
+Author: Philippe TEMESI — https://www.tems.be
+Last updated: December 2026
+Crate: twinvq (VQF / TwinVQ)
+File: docs/encoder-improvements.txt
+
+This document gathers:
+  - the current encoder architecture;
+  - what has been fixed and validated;
+  - known limitations;
+  - remaining improvement strategies, in order of priority;
+  - external references and test commands.
+
+--------------------------------------------------------------------------------
+1. CURRENT ARCHITECTURE
+--------------------------------------------------------------------------------
+
+Main files:
+
+  src/encoder.rs
+      VqfEncoder, VqfEncoderConfig
+      analyze_frame()          -> long frame (ONLY_LONG)
+      analyze_start_frame()    -> LONG_START frame
+      analyze_short_frame()    -> short frame, lifting analysis
+      analyze_medium_frame()   -> Medium frames 4 / 7 / 8
+      analyze_long_medium_frame() -> frames 5 / 6
+      analyze_stop_frame()     -> LONG_STOP frame
+      quantize_lsp()
+      choose_bark()
+      quantize_subvectors()    -> parallel VQ search (Rayon)
+      write_frame()
+      write_non_long_frame()   -> Short / Medium
+      lpc_lsf()                -> legacy time-domain LPC (A/B validation)
+      lpc_lsf_from_spectrum()  -> LPC from MDCT spectrum + lag-window
+                                  + gamma (long, short, Medium)
+      detect_attack()
+      WindowSelector           -> ONLY_LONG / LONG_START /
+                                  EIGHT_SHORT / LONG_STOP state machine
+
+  src/attack.rs
+      AttackDetector            -> port of ntt_mchkat48 (Batch 7)
+
+  src/window_analysis.rs
+      TransitionAnalyzer       -> precomputed windows and buffers
+      long_start()             -> LONG_START analysis
+      long_stop()              -> LONG_STOP analysis
+      long_medium()            -> LONG_MEDIUM analysis
+      FastMdct                 -> MDCT 2N -> N via folding + DCT-IV
+                                  (Batch 4); the naive sum is now only used
+                                  as a reference in tests
+
+  tests/quality.rs
+      short SNR at 44,1 kHz and 8 kHz, Medium, decorrelated stereo, left-only,
+      forced transitions, impulse, Medium transitions (experimental).
+
+  src/decoder.rs
+      decode_ppc(), ppc_shape_indices()
+      ppc_gain_from_bits(), ppc_period_and_width()
+      short_gain_from_bits(), sub_gain_from_bits()
+      lpc_envelope()
+
+  src/lib.rs
+      features: decode, encode, full (default = full)
+      rayon only with encode
+
+--------------------------------------------------------------------------------
+2. WHAT HAS BEEN FIXED AND VALIDATED
+--------------------------------------------------------------------------------
+
+2.1 Fundamental MDCT analysis bug (fixed)
+    target_time_buffer() used current[half + k] instead of
+    current[frame_size - 1 - k]. All AC signals were distorted,
+    only DC remained correct. This was the main cause of the initial noise.
+
+2.2 Adaptive LPC
+    - Long LPC from the MDCT power spectrum, lag-window 0.02,
+      then gamma band expansion 0.95 (see 2.11).
+    - LPC from the MDCT spectrum for short and Medium frames
+      (lpc_lsf_from_spectrum).
+    - LPC -> LSF conversion by root finding of P/Q.
+    - The old time-domain LPC (Hann + autocorrelation) is no longer used
+      for ONLY_LONG: it was clearly worse at 44,1 kHz.
+
+2.3 PPC aligned with the reference
+    - Harmonic comb search over all
+      representable period codes.
+    - ppc_shape_indices(): table of shape sampling positions,
+      built once per period code (exact mirror of
+      add_peak on the decoder side).
+    - Gain selection over the entire support.
+    - Benchmark: bass 82 Hz 40 -> 47 dB, 110 Hz 45 -> 49 dB,
+      note tails clearly cleaner.
+
+2.4 Bark envelope
+    - Floor in the fit (BARK_FLOOR = 0.20) to avoid overestimating
+      quiet bands and reduce high-frequency noise leakage.
+    - Gain/floor adapted to short frames (choice of one bark code per
+      sub-block + sub_gain adjustment).
+
+2.5 Short frames and transitions
+    - Complete EIGHT_SHORT_SEQUENCE bitstream: Short main codes,
+      bark per sub-block, use_hist, global gain + sub_gain, LSP, no PPC.
+    - LONG_START and LONG_STOP implemented.
+    - LONG_START now uses a dedicated analysis
+      (TransitionAnalyzer::long_start), mirroring long_stop and the
+      LONG_START_SEQUENCE branch of buffer2freq. Previously it used
+      ONLY_LONG analysis, hence an analysis window different from the one
+      applied by the decoder.
+    - START/STOP frames compute their LPC from the actually quantized
+      spectrum, no longer from target_time_buffer.
+    - Forced sequences long -> start -> short -> stop -> long validated:
+      impulse decoded at the correct position (delta 0 at 44,1 kHz).
+    - Short analysis rebuilt to exactly invert the decoder synthesis
+      (see 2.8). The old 256-point MDCT analysis did not
+      match the decoder's short window.
+
+2.6 Stability
+    - Tests added:
+        all_window_paths_stay_finite
+        all_modes_all_window_paths (ignored, release)
+        short_frames_round_trip
+        stereo_tone_round_trip_is_clean
+    - 9 modes x mono/stereo x long/auto/short paths encoded then
+      decoded with our decoder: correct lengths, no non-finite
+      values, no panic.
+
+2.7 Recent critical fixes (December 2026)
+    - Stereo short frames: the residual and weights are now
+      written with the channel offset (ch * frame_size). Previously channel 1
+      overwrote channel 0 and the short right/side was corrupted.
+    - Short frame: bark target normalized by a short residual_reference
+      (RMS of the Short codebooks), global gain searched, sub_gain
+      chosen by exact SSE and weighted bands.
+    - set_forced_wtypes()/write_frame() now accept 0..8;
+      Medium transitions 4/5/6/7 are written, but remain
+      experimental.
+    - New file tests/quality.rs:
+        - level and SNR of short frames (44,1 kHz and 8 kHz);
+        - decorrelated stereo (L 440 Hz / R 660 Hz), channels not swapped;
+        - left-only: no leakage into the right channel;
+        - forced long/start/short/stop sequence;
+        - impulse at the correct position and low pre-echo;
+        - pure Medium and Medium transitions written/decoded;
+        - long LPC validation on 44,1 kHz synthetic music.
+
+2.8 Short-frame analysis/synthesis (fixed)
+    - Finding: short SNR was constant (~12,9 dB) at 48 and 80 kb/s
+      and for amplitudes from 0,02 to 0,9. The problem was therefore
+      neither quantization, nor gain, nor bit budget.
+    - Cause: the decoder does not use a standard MDCT for short frames.
+      imdct_and_window() performs an IMDCT of nshort = size/sub
+      coefficients, applies a wsize = size/(sub*2) window
+      only to the first nshort/4 samples, copies the
+      middle, then uses the end as overlap for the next block
+      (last_block_pos = (size + wsize)/2).
+    - Solution: lifting analysis in analyze_short_frame().
+      For each short block, the desired IMDCT output y is built
+      directly:
+        - head (nshort/4): 2x2 rotation with the short window;
+        - middle (nshort/2): copy of the input samples;
+        - tail (nshort/4): 2x2 rotation with the next block.
+      Then y is passed into the DCT-IV (same wrapper as the long path)
+      to obtain the coefficients.
+    - The frame offset is (frame_size - wsize)/2, not the old
+      nflat = (frame_size - nshort)/2. This 32-sample
+      shift (at 44,1 kHz) was what broke the alignment.
+    - Direct validation analysis -> synthesis without quantization:
+      SNR > 130 dB, correlation 1,0.
+    - Full encoder result: short SNR ~46,8 dB at 44,1 kHz/48 kb/s,
+      ~50 dB at 80 kb/s, ~29,3 dB at 8 kHz/8 kb/s (settings 2.9).
+    - Interoperability: a forced-short stream decoded by FFmpeg gives
+      ~47,0 dB on the same sine, consistent with our decoder.
+
+2.9 Fine-tuning of short frames (8 kHz and others)
+    - Bark history: the use_hist bit is now chosen per
+      sub-block. Marginal gain on a sine, but the bit was previously
+      always wasted at 0; the stream remains decodable by FFmpeg.
+    - Short target factor: 1.2. The residual better uses the dynamic range
+      of the codebooks instead of staying at ~70 % of their RMS.
+    - Short bark floor: 0.60 (instead of 0.20). Short frames
+      have fewer main bits; weighting quiet bands more heavily
+      avoids spending everything on the dominant peak.
+    - LPC regularization: 10 % blend toward the flat envelope. A short
+      block has few samples and the spectral LPC may
+      overfit; this blend helps especially at 8 kHz and 11 kHz.
+    - Results (440 Hz sine, 0,4):
+        8 kHz/8 kb/s   : 27,9 -> 29,3 dB
+        11 kHz/8 kb/s  : 20,3 -> 21,7 dB
+        16 kHz/16 kb/s : 41,3 -> 41,1 dB (negligible loss)
+        22 kHz/20 kb/s : 41,6 -> 41,9 dB
+        44,1 kHz/48    : 45,1 -> 46,8 dB
+    - 8 kHz investigation:
+        - direct transform without quantization: 135,8 dB;
+        - flat LPC: 0,3 dB; time-domain LPC: 11,5 dB (spectral LPC
+          is therefore the right choice);
+        - lag-window 0.02 optimal (0.01: 26,8 dB, 0.03: 27,4 dB);
+        - weight floor in the quantizer: degrades;
+        - 8 kHz long: 33,2 dB, short: 29,3 dB;
+        - 11 kHz/8: short 21,7 dB, long 35,2 dB.
+    - Conclusion: at 8 kHz the remaining ceiling is no longer the analysis,
+      the LPC or the bark, but the bit cost of the short frame:
+      88 bits of bark/sub_gain/use_hist for 8 sub-blocks, versus
+      19 bits for the long frame, on 512-bit frames.
+      The natural lever is therefore the Medium frame (2 sub-blocks).
+
+2.10 Medium frames (wtype 8)
+    - The decoder processes Medium as a sequence of sub-blocks of
+      bsize = size/sub, with a window wsize = bsize. The analysis is
+      therefore a standard half-MDCT of bsize points:
+        offset = (frame_size - bsize) / 2 ;
+        start  = (n - 2) * frame_size + offset + j * bsize ;
+        target_time_buffer(current, next) + Dct4(bsize).
+    - Direct validation analysis -> synthesis without quantization:
+      SNR ~135,5 dB at 8 kHz.
+    - Bitstream: write_non_long_frame() writes the Medium main codes,
+      per-sub-block bark (n_coef = 2), use_hist, global gain
+      + sub_gain per sub-block, the LSPs, and no PPC.
+    - Medium bark fit: exhaustive search of the n_coef codebook indices
+      (2^10 combinations for 8 kHz), global gain + sub_gain,
+      target normalized by medium_residual_reference, target scale 1.2,
+      bark floor 0.30.
+    - Results (440 Hz sine, 0,4, 20 frames):
+        8 kHz/8 kb/s   : 39,6 dB (steady state ~44-46 dB);
+        11 kHz/8 kb/s  : 35,1 dB;
+        16 kHz/16 kb/s : 46,0 dB;
+        44,1 kHz/48    : 53,0 dB (steady state ~59 dB).
+    - Interoperability: a 44,1 kHz Medium stream decoded by FFmpeg
+      gives ~58,4 dB over 2 s, identical to our decoder.
+    - Transitions implemented at the bitstream/analysis level:
+        4: short -> medium (first medium sub-block in short window);
+        5: long -> medium (long-medium window);
+        6: medium -> long (long window);
+        7: medium -> short (last medium sub-block);
+        8: only medium.
+    - Important measurement: pure Medium frames are excellent
+      (~39,6 dB at 8 kHz), but an isolated transition frame drops
+      to 13-20 dB and the FFmpeg decoder does not reconstruct these
+      transitions as cleanly as a pure Medium stream. A
+      long -> medium -> long sequence therefore remains experimental.
+    - Consequence: automatic Medium is at the mode level
+      (set_auto_medium) and encodes the entire stream in Medium for
+      modes <= 16 kHz / <= 16 kb/s/channel, which avoids a transition.
+      Transitions 4/5/6/7 remain available via
+      set_forced_wtypes for experimentation.
+
+2.11 Reference long LPC (44,1 kHz)
+    - Change: ONLY_LONG now computes LPC from the MDCT power
+      spectrum (sum of sub-frames), with lag-window 0.02,
+      normalization (r0+1e-5)*1.02, Levinson, then band expansion
+      gamma 0.95.
+    - The old time-domain LPC is removed from the default long path;
+      it remains accessible via set_legacy_long_lpc() for A/B.
+    - Measurement on a multi-tone synthetic signal (440+880+1760 Hz +
+      noise), 2 s, mono:
+        total bitrate  long before  long after
+        80 kb/s      22,8 dB     34,98 dB
+        96 kb/s      30,7 dB     36,70 dB
+        128 kb/s     35,4 dB     38,55 dB
+        160 kb/s     37,3 dB     40,41 dB
+      That is +2,5 to +12 dB depending on the bitrate; the gain is strongest at
+      80 kb/s, the most constrained mode.
+    - On a 440 Hz sine, the spectral LPC remains excellent (~63 dB at
+      96 kb/s total).
+    - The reference's full sqrt cepstrum + cep2alf is not
+      yet ported; the current version (spectrum + gamma) captures
+      most of the gain.
+
+2.12 Perceptual weighting (prototype not retained)
+    - A first port of the ntt_scale_tf_perceptual_model formula was
+      tested (weights bark^0.3 * (1/lpc)^0.5 * lpc/bark * ratio).
+    - Objective result: -4 to -5 dB SNR on the multi-tone signal,
+      and the "full" version with absolute threshold does even worse.
+    - Likely cause: the reference combines this weight with bandUpper,
+      the band preprocessing and the gain normalizations, absent
+      from the prototype.
+    - Conclusion: do not enable this prototype. The full port of
+      ntt_tf_perceptual_model.c + A/B listening remains to be done.
+
+2.13 Speed optimizations (Batch 1 + Batch 2, December 2026)
+    - Release profiling, stereo 44,1 kHz, 48 kb/s/channel, 2 s:
+        main VQ ~55 % of wall time and ~85-90 % of CPU;
+        LPC (autocorrelation + LPC->LSF + LSP) ~30 %;
+        PPC ~6 %; bark/gain ~2 %.
+      The naive MDCT is only used by START/STOP/LONG_MEDIUM:
+      it is not on the hot path of long-only encodings
+      80/96 kb/s. It becomes a major cost only if automatic
+      switching or mchkat48 is enabled.
+    - Batch 1 (VQ):
+        - `DivisionPlan` cached per frame type instead of being
+          rebuilt on every frame;
+        - codebooks converted i16 -> f32 once at construction;
+        - work buffers reused per thread via Rayon `map_init`;
+        - prescreening of 48 candidates per sign and per codebook for
+          long frames (inspired by the reference's N_CAN), then
+          exhaustive search over the retained pairs;
+        - Short, Medium and PPC frames remain exhaustive: they are not
+          on the long-only 80/96 kb/s hot path and their
+          quality must not regress;
+        - exhaustive variant (`quantize_subvectors_preselect(..., 64)`)
+          kept for exact-reconstruction tests.
+      Result: 48 kb/s/channel, 2 s stereo, from ~1,00 s to ~0,69 s
+      wall time (1,45x) and ~8,7 s to ~6,6 s CPU (1,3x) on the measurement
+      machine. The gain is of the same order at 40/64/80 kb/s/channel.
+      Quality cost measured on 4 real FLAC excerpts at 40/48/64/80:
+      segSNR -0,13 to -0,16 dB, HF -0,09 to -0,14 dB, side -0,11 to
+      -0,13 dB, LSD +0,06 to +0,09. Setting 64 candidates per sign
+      restores exhaustive search (no loss) but removes
+      most of the speed gain.
+    - Batch 2 (LPC):
+        - autocorrelation from the spectrum: rotation recurrence
+          for cos(2*pi*lag*bin/(2*subframe)) instead of one libm
+          `cos` call per bin;
+        - LPC->LSF: cos/sin((half-k)*w) by recurrence instead of one
+          `cos`/`sin` per coefficient and per grid point.
+      The computations remain in f64; the LSF target precision is
+      unchanged. Combined with Batch 1, the measured gain is 1,4 to 1,6x in
+      wall time at 40/48/64/80 kb/s/channel.
+    - Benchmark:
+        cargo run --release --example bench_encoder -- 2 40 48 64 80
+      `RAYON_NUM_THREADS` controls VQ parallelism.
+
+2.14 PPC and transition optimizations (Batch 3, version 2026.1.01)
+    - PPC:
+        - `ppc_shape_indices()` builds a table of sampling positions
+          per period code, only once at encoder construction. The comb
+          search no longer makes 512 calls to `ppc_extract_shape`
+          per channel and per frame.
+        - the table is also used for shape placement, in place of
+          `ppc_place_shape`.
+        - the PPC gain table (`ppc_gains`) is precomputed; the gain
+          selection loop no longer calls `mulawinv` per code.
+      The PPC output is unchanged (same period, shape and gain
+      indices); the 440 Hz sine keeps its SNR.
+    - Transitions:
+        - `TransitionAnalyzer` precomputes the long/short/medium windows
+          and reuses the `input`, `windowed` and spectrum buffers for
+          LONG_START, LONG_STOP and LONG_MEDIUM.
+        - Allocations and per-transition-frame `sin` calls disappear.
+      The naive MDCT of these transitions is replaced by folding +
+      Dct4/FFT from Batch 4 (see 2.15).
+    - Cumulative result (baseline 1.0.0 -> 2026.1.01), 2 s stereo 44,1 kHz:
+        40 kb/s/channel: 0,93 -> 0,55 s
+        48 kb/s/channel: 1,03 -> 0,61 s
+        64 kb/s/channel: 1,25 -> 0,75 s
+        80 kb/s/channel: 1,43 -> 0,86 s
+      i.e. about 1,6-1,7x in wall time on the measurement machine.
+
+  2.15 Fast MDCT for transitions (Batch 4, version 2026.1.02)
+    - `TransitionAnalyzer` no longer uses the naive O(N^2) sum of
+      `mdct()`. `FastMdct` folds the 2N windowed samples into two
+      N-point vectors, then computes the result with two DCT-IVs
+      (N = frame_size, i.e. 2048 at 44,1 kHz).
+    - Identity used: the MDCT basis is a rotation of a pair
+      DCT-IV / DST-IV,
+        out[k] = (cos B_k * C[k] - sin B_k * S[k]) / N,
+        B_k = pi/4 (2k+1),
+        C[k] = DCT-IV(x[m] - x[2N-1-m])[k],
+        S[k] = (-1)^k DCT-IV(reverse(x[m] + x[2N-1-m]))[k].
+      The cos B_k / sin B_k tables are precomputed at construction,
+      like the windows.
+    - Measured cost of the transform alone, release, N = 2048, on the measurement
+      machine: ~258 ms -> ~0,07 ms per frame and per channel (~3700x). On a
+      stream with transitions, this represents ~0,5 s -> ~0,14 ms per stereo
+      frame, instead of ~20x real time for the MDCT alone.
+      Automatic switching therefore becomes measurable in practice.
+    - Accuracy: max relative error ~1,7e-8 compared with the reference
+      sum (f32 FFT precision), validated by
+      `fast_mdct_matches_reference` (64, 128, 256, 1024 points) and
+      `fast_mdct_is_linear`. The transition quality tests
+      (impulse, forced sequence) pass unchanged.
+
+  2.16 Automatic mchkat48 switching (Batch 7, version 2026.1.02)
+    - Faithful port of `ntt_mchkat48` in src/attack.rs
+      (`AttackDetector`), with the `ntt_get_wty` state machine already
+      present in `WindowSelector`.
+    - Detector details:
+        - sliding history of 1 + frame_size samples per channel,
+          reset at the beginning of each encoding;
+        - 8 sub-blocks per frame, cut starting at 5/8 of the frame:
+          the measurement therefore covers the end of the current frame and 5/8 of the
+          next frame (natural lookahead, like the reference);
+        - long power over the last block, order-1 autocorrelation
+          over a Hamming window (0.54 - 0.46 cos), lag-window 0.02
+          (first tap 702/703), `ntt_corref` of order 1;
+        - prediction residual power over the last eighth,
+          then product / inverse / sum / `ratio` / `ratior` over the
+          8 sub-blocks x channels;
+        - thresholds `1.8 * mod` and `1.4 * mod` with the condition
+          `0.5 / band / (1 - ref^2)`, `mod = 0.85`;
+        - band according to the reference's isampf: 1.0 at 44,1 kHz,
+          0.75 for 22/16 kHz, 0.5 for 11/8 kHz;
+        - final vetoes `ref > 0.95` (signals too tonal) and
+          `sum_i / sum_d < 0.25` (transient too early in the window).
+    - Important point: the reference is fed 16-bit PCM
+      (`short` converted to double). The constants `+0.1` (long
+      power) and `+1e-4` (residual power) assume this scale.
+      Since the encoder's internal planes are in ±1, the analysis multiplies
+      the samples by 32768 (`REFERENCE_SCALE`) to recover the
+      intended behavior. Without this scaling, the detector still triggers
+      even less often.
+    - Stereo: the encoder works in mid/side; the detector reconstructs
+      L/R before analysis to remain faithful to the reference.
+    - `WindowSelector` follows `ntt_get_wty` (OnlyLong / LongStart /
+      EightShort / LongStop). `set_window_hangover(n)` adds n short
+      frames after an attack (0 by default, reference
+      behavior); this is an experimental lever.
+    - API added: `set_window_hangover(u8)` and `window_types()` (windows
+      chosen for the last stream, useful for A/B measurements).
+    - Measured results:
+        - detector unit tests: silence, stationary sines
+          (82/440/1760 Hz) and purely tonal attacks do not trigger;
+          broadband burst in the lookahead or at the start of a frame
+          triggers, including on a single channel in stereo;
+        - expected sequence verified end to end: a burst in
+          block 6 gives LONG_START frame 7, EIGHT_SHORT frame 8,
+          LONG_STOP frame 9, then back to long;
+        - real A/B on 4 stereo 44,1 kHz FLAC files, 2 excerpts of 12 s,
+          40/48 kb/s/channel, long-only vs auto vs auto+hangover 2:
+            auto: 0 to 5 switched frames out of 261 depending on the excerpt;
+            differences <= 0,03 dB (segSNR, SNR, side, LSD) and <= 0,08 dB
+            (HF 4-8 kHz with hangover 2); peak and clipping unchanged;
+            hangover 2: 5 to 7 switched frames, same metrics.
+        - On this music, the tonal veto (`ref > 0.95`) rejects most
+          attacks: the detector is indeed very
+          conservative, like the reference.
+        - Synthetic test (220 Hz sine + broadband click): the
+          long/start/short/stop sequence is produced, SNR loses
+          ~0,4 dB, but the measured pre-echo is not reduced: the quantization
+          noise of short frames compensates for the localization gain.
+          Short frames therefore remain a perceptual tool, not an objective
+          gain at 44,1 kHz.
+    - Conclusion: automatic switching is now faithful, safe and
+      without measurable regression, but it is rarely active. It remains
+      disabled by default (`set_auto_window_switching(false)`).
+
+  2.17 Long 44,1 kHz quality (Batch 5, version 2026.1.02)
+    Measurements: 4 stereo 44,1 kHz FLAC files, 2 excerpts of 12 s, long-only,
+    average over 8 runs, internal decoder (identical to FFmpeg).
+
+    a) Gain requantization after VQ
+       - After the main VQ, the codes are dequantized and the
+         global gain is re-optimized in the weighted least-squares sense
+         using LPC, against the actually coded residual (the "requntize
+         gain" block of ntt_tf_quantize_spectrum.c).
+       - Bark codes remain unchanged; only the gain code is
+         re-chosen among the 256 bitstream values. The error therefore cannot
+         increase compared with the old code.
+       - Gain measured alone: +0,06 to +0,10 dB segSNR and +0,13 to
+         +0,35 dB SNR, increasing with bitrate.
+
+    b) Weighted PPC
+       - The period screening uses the reference weight
+         `(lpc_spectrum + 0.001)^-0.1`, i.e. `(lpc_env + 0.001)^0.1`
+         with our conventions: harmonic energy in formants
+         counts more. Quality tests remain green.
+       - Measured gain: +0,10 to +0,14 dB segSNR and HF.
+       - Two variants tested then rejected:
+           weighting the PPC shape VQ: -0,05 dB on average;
+           weighting the PPC gain choice by LPC: -0,16 dB at 48 kb/s.
+
+    c) Long bark floor
+       - BARK_FLOOR goes from 0.20 to 0.30 on long frames.
+       - Measured gain: +0,04 to +0,07 dB segSNR, HF and side
+         slightly better, LSD better.
+       - Trials 0.12 (-0,11 dB) and 0.40/0.55 (neutral/negative at 80 kb/s)
+         discarded.
+
+    d) Cumulative results (baseline Batch 4/7 -> Batch 5)
+       total bitrate   segSNR                    SNR                      LSD
+       80 kb/s       20,19 -> 20,42 (+0,23)    19,49 -> 19,78 (+0,29)    9,016 -> 8,935
+       96 kb/s       21,66 -> 21,90 (+0,24)    20,82 -> 21,15 (+0,33)    8,676 -> 8,588
+       128 kb/s      23,97 -> 24,24 (+0,27)    22,86 -> 23,32 (+0,46)    7,973 -> 7,905
+       160 kb/s      25,93 -> 26,21 (+0,28)    24,48 -> 25,05 (+0,57)    7,191 -> 7,136
+       Side gains +0,09 to +0,18 dB, peak is unchanged, FFmpeg
+       decoding remains identical to our decoder.
+
+    e) Long bark history: tested then rejected
+       - The `use_hist` bit was tried on long frames with the
+         decoder's MA prediction (`0.72 * raw + 0.28 * hist + 1`).
+         A unit test proves that the encoder model is identical to
+         `dec_bark_env` (same codes, gain, history).
+       - Result: segSNR 21,66 -> 16,04 dB at 96 kb/s (85 % of
+         per-channel calls choose the history). The prediction
+         contracts the envelope by 28 %, the sparse VQ can no longer
+         follow the target shape, and the per-band error criterion does not
+         see it.
+       - Conclusion: long frames keep `use_hist = 0`. The bit
+         remains reserved for the short path, as before.
+
+    f) Full perceptual weight: ported then rejected
+       - The long branch of ntt_tf_perceptual_model.c was faithfully
+         ported (bandUpper, amplitude/geometric-mean ratio,
+         0.8/0.2 smoothing, GAMMA_O/W/W_MIC/CH, normalizations) and
+         used as VQ weight (squared in the distance, like
+         `pw2` in the reference).
+       - Result on the control excerpt: -14,4 dB at 96 kb/s and
+         -15,4 dB at 160 kb/s. The weighting emphasizes
+         spectral valleys; without the reference's band preprocessing
+         and gain normalizations, the sparse VQ sacrifices
+         the whole spectrum.
+       - Conclusion identical to prototype 2.12: do not enable it. The
+         full port of the chain (bands, gain, normalizations) remains
+         a separate project, to be validated by listening.
+
+  2.18 Extended 44,1 kHz 64/80 kbit/s/channel modes (version 2026.1.03)
+    Measurements: 4 stereo 44,1 kHz FLAC files, 8 s excerpts at 35 %, long-only,
+    internal decoder, average over 4 tracks.
+
+    a) Retained settings
+       - Exhaustive long VQ for extended modes (64 candidates/sign
+         instead of 48);
+       - long LPC gamma 0.90 instead of 0.95;
+       - long bark floor 0.40 instead of 0.30.
+       Standard modes keep 48 candidates, gamma 0.95 and bark 0.30.
+
+    b) Results
+         bitrate/channel   segSNR              SNR                 LSD
+         64 kbit/s     25,49 -> 25,78     24,38 -> 24,67      8,461 -> 8,296
+         80 kbit/s     27,54 -> 27,82     26,29 -> 26,58      7,636 -> 7,510
+       HF 2-4 kHz: 16,48 -> 16,82 and 18,77 -> 19,10.
+       HF 4-8 kHz: 11,34 -> 11,60 and 14,06 -> 14,31.
+       Side      : 18,86 -> 19,14 and 20,74 -> 21,01.
+       That is +0,28 to +0,29 dB segSNR and SNR, with better HF,
+       better side and better LSD.
+
+    c) Cost
+       - 2 s stereo 44,1 kHz, 8 threads: ~1,06 s at 64 kbit/s/channel and
+         ~1,26 s at 80, versus ~0,75/0,86 s with 48 prescreening.
+       - The extra cost comes from exhaustive VQ; it remains acceptable for
+         modes whose goal is quality during internal decoding.
+
+    d) Hierarchical "48k base + refinement" layout: tested then rejected
+       - Principle: keep the 296 14D divisions of the 48 kbit/s/channel mode
+         and add 5 bits (64) or 10 bits (80) of refinement per division,
+         with 32-entry codebooks (64) or a 32x32 tree (80).
+       - Full implementation (bitstream, encoder, decoder, codebooks
+         trained by k-means on 12 excerpts) then measurement:
+           64 kbit/s/channel: 25,41 dB segSNR;
+           80 kbit/s/channel: 27,44 dB.
+       - Refinement does reduce the residual error of the base VQ
+         (~1,9 dB at 5 bits, ~3,8 dB at 10 bits), but the stretched 48k
+         layout remains better at equal bitrate: its 14 bits per vector are more
+         efficient than a fixed 48k base followed by an additive correction.
+       - The hierarchical layout is also slower (~1,8/2,4 s for 2 s
+         stereo) because of the second VQ pass.
+       - Conclusion: the stretched 48k layout is kept for 64/80; only
+         the encoder settings above are enabled.
+
+    e) Scope
+       - The 64/80 modes remain non-standard and not decodable by FFmpeg.
+       - The standard 40/48 kbit/s/channel modes and all other VQF modes
+         are unchanged and remain FFmpeg-compatible.
+
+  2.19 Side/HF and headroom at standard 80/96 bitrates (version 2026.1.04)
+    Measurements: 4 stereo 44,1 kHz FLAC files, 8 s excerpts at 35 %, long-only,
+    internal decoder.  Reminder: 80/96 kbit/s total = 40/48 kbit/s/channel.
+
+    a) Side/HF weighting
+       - Side and HF 2-8 kHz remain the weak areas at 80/96.
+       - For the standard 44,1 kHz/40 and 48 modes, the long VQ weight is
+         multiplied by 1.5 for the side channel and by 1.5 above 2 kHz;
+         the same factor is used in gain requantization.
+       - Other modes keep the reference weighting (factors 1.0).
+       - Average results:
+           total bitrate   segSNR              HF 2-4 kHz          HF 4-8 kHz
+           80 kbit/s     21,62 -> 21,53      12,21 -> 12,65      7,40 -> 7,59
+           96 kbit/s     23,15 -> 23,07      13,75 -> 14,19      9,15 -> 9,44
+           total bitrate   side                 LSD
+           80 kbit/s     15,42 -> 15,98       9,47 -> 9,45
+           96 kbit/s     16,85 -> 17,43       9,19 -> 9,17
+       - Cost: -0,08 to -0,09 dB segSNR, for +0,44 dB in HF 2-4 kHz,
+         +0,19 to +0,29 dB in HF 4-8 kHz and +0,56 to +0,58 dB on the side.
+       - The weighting is adjustable via `set_perceptual_weights` (experimental
+         API); the defaults above are a measured trade-off, to be confirmed
+         by listening.
+
+    b) Headroom
+       - `set_input_gain(gain)` applies a static gain before encoding;
+         `set_headroom_db(db)` is a shortcut.
+       - Default: gain 1.0, so no level modification.
+       - Example: on a full-scale sine at 48 kbit/s/channel, the decoded
+         peak goes from ~1.013 to ~0.504 with `set_headroom_db(6.0)`.
+       - The level is not restored at decoding; the player or the
+         caller must apply compensation if desired.
+
+    c) Scope
+       - No bitstream change: files remain decodable by
+         this crate and by FFmpeg.
+       - Side/HF weighting only applies to long frames for
+         now; short and Medium frames keep the existing
+         weighting.
+       - Headroom is optional and disabled by default.
+
+  2.20 Comparison with tvqenc.dll (version 2026.1.04 +)
+    - The NTT ENC2.3.1.02 DLL (and original/libtvqe.a) uses for the bark
+      envelope a per-band weighting derived from LPC (pwt = 1/sqrt(lpc_ref),
+      bwt average per band, power in fwvq) and tries use_hist = 0/1
+      on long frames (fwclvq, factor 0.28) taking into account the
+      decoder's interleaved history.
+    - Adopted in our encoder: band weight = average of
+      lpc_env^0.15 (instead of target^2 + floor), and search for the long
+      use_hist bit with a separate long history, initialized to zero and updated
+      in order i*bark_n_coef+j.
+    - A/B on 4 stereo 44,1 kHz FLAC files, 8 s, long-only (baseline -> after):
+        40 kb/s/c: segSNR 21,53 -> 22,02; SNR 20,54 -> 20,98; side 15,98 -> 16,25
+        48 kb/s/c: segSNR 23,07 -> 23,56; SNR 22,03 -> 22,49; side 17,43 -> 17,70
+        64 kb/s/c: segSNR 25,78 -> 26,34; SNR 24,67 -> 25,21; side 19,14 -> 19,37
+        80 kb/s/c: segSNR 27,82 -> 28,43; SNR 26,58 -> 27,34; side 21,01 -> 21,19
+      LSD and HF 2-4 kHz also improve; HF 4-8 kHz slightly better.
+    - Full detail, function correspondence and remaining leads
+      (weighted LSP, weighted PPC, Medium/Short bark, perceptual model):
+      docs/dll-comparison.md.
+
+--------------------------------------------------------------------------------
+3. REFERENCE MEASUREMENTS (indicative)
+--------------------------------------------------------------------------------
+
+Environment: i7-10510U, release + LTO, RAYON_NUM_THREADS=8.
+
+  - 440 Hz sine, stereo 44,1 kHz, 48 kb/s/channel:
+      correlation ~0,99997, SNR ~43 dB.
+  - Mono speech 44,1 kHz, 48 kb/s: SNR ~23 dB.
+  - Mono music 44,1 kHz, 48 kb/s: SNR ~21 dB.
+  - Multi-tone synthetic signal 44,1 kHz, 2 s, mono:
+        80 kb/s total  : 34,98 dB (long, spectral LPC)
+        96 kb/s total  : 36,70 dB
+        128 kb/s total : 38,55 dB
+        160 kb/s total : 40,41 dB
+      (before spectral LPC: 22,8 / 30,7 / 35,4 / 37,3 dB)
+  - Dense stereo 44,1 kHz excerpt, 96 kb/s total: SNR ~10 dB.
+
+  - Long LPC validation on 4 real stereo 44,1 kHz FLAC files
+    (15 s excerpts, position 35 %, long-only, average over 4 tracks):
+        total bitrate  segSNR before -> after   HF 2-8k before -> after
+        80 kb/s      15,88 -> 21,72 dB       3,42 -> 9,86 dB
+        96 kb/s      18,21 -> 23,25 dB       5,71 -> 11,56 dB
+        128 kb/s     22,34 -> 25,65 dB       9,37 -> 14,03 dB
+        160 kb/s     25,24 -> 27,76 dB      12,67 -> 16,58 dB
+      The stereo side also gains: 9,44 -> 15,72 dB at 80 kb/s,
+      11,54 -> 17,16 dB at 96. The decoded peak drops (1,11 -> 1,02
+      at 80 kb/s), so less clipping.
+    - Second excerpt (65 %) at 80/96: segSNR 13,39 -> 18,79 and
+      15,55 -> 20,22 dB; HF 3,30 -> 10,01 and 5,74 -> 11,74 dB.
+      All 8 comparisons at 80/96 improve in segSNR.
+    - Caveat: the log spectral distance (LSD) is mixed. It
+      improves at 80/96 on most excerpts, but degrades
+      at 128/160 on 3 tracks out of 4, while segSNR, HF and side
+      improve. This is probably a spectral tilt change
+      (flatter/brighter LPC); A/B listening must decide.
+    - Harness: tools/validate_encoder.py (FLAC excerpts, 80/96/128/160,
+      spectral vs legacy LPC, CSV + WAV).
+  - Forced short frames, 440 Hz sine, 44,1 kHz:
+      correlation ~0,99999, SNR ~46,8 dB at 48 kb/s/channel,
+      ~50 dB at 80 kb/s/channel.
+      Level stability: SNR ~45 to 47 dB for amplitudes from
+      0,02 to 0,9.
+  - Forced short frames at 8 kHz/8 kb/s: SNR ~29,3 dB (correlation
+      ~0,999).
+  - Forced Medium frames, 440 Hz sine, 20 frames:
+      8 kHz/8 kb/s: ~39,6 dB (steady state ~44-46 dB);
+      11 kHz/8 kb/s: ~35,1 dB;
+      16 kHz/16 kb/s: ~46,0 dB;
+      44,1 kHz/48: ~53,0 dB (steady state ~59 dB).
+  - 44,1 kHz Medium stream decoded by FFmpeg: ~58,4 dB over 2 s,
+      identical to our decoder.
+  - Forced long/start/short/stop transition, 440 Hz sine:
+      correlation ~0,9999, SNR ~36,4 dB.
+  - Impulse in a forced transition: decoded peak at the same position
+      (delta 0 at 44,1 kHz).
+  - Short stream decoded by FFmpeg: SNR ~47,0 dB (same sine), which
+      validates bitstream compatibility with the reference decoder.
+  - Long stereo 440/660 Hz: SNR ~47 dB per channel, channels not swapped.
+  - Short stereo 440/660 Hz: SNR ~46,8 / 44,5 dB.
+  - Left-only: leakage into the right channel ~-30 dB below the left channel.
+  - Standard 44,1 kHz modes (2026.1.04), 4 FLAC files, 8 s excerpts, long-only:
+        80 kbit/s total: segSNR 21,53 dB, SNR 20,54, side 15,98, LSD 9,45;
+        96 kbit/s total: segSNR 23,07 dB, SNR 22,03, side 17,43, LSD 9,17.
+      Side/HF weighting 1.5/1.5@2 kHz: HF 2-4 kHz 12,65/14,19 and
+      HF 4-8 kHz 7,59/9,44, versus 12,21/13,75 and 7,40/9,15 before.
+  - Extended 44,1 kHz modes (2026.1.03), 4 FLAC files, 8 s excerpts, long-only:
+        64 kbit/s/channel: segSNR 25,78 dB, SNR 24,67, side 19,14, LSD 8,30;
+        80 kbit/s/channel: segSNR 27,82 dB, SNR 26,58, side 21,01, LSD 7,51.
+      Performance 2 s stereo: ~1,06 s at 64, ~1,26 s at 80 (8 threads),
+      versus ~0,75/0,86 s with 48 prescreening.
+  - Performance 2 s stereo 44,1 kHz: ~1,0 s at 8 threads,
+      ~3-4 s single-threaded.
+
+Points of attention:
+  - Decoded peaks can exceed 1.0 on very loud material
+    (up to ~1,5 observed on a hot stereo excerpt). Risk of
+    clipping in the player, independently of the codec.
+  - Spectral error on speech/music is dominated by high
+    frequencies (> 2,5 kHz).
+  - The stereo side is not an independent output channel: the
+    decoder applies the M/S butterflies. Error must be measured in
+    L/R, not the SNR of the side alone; a weaker side is expected.
+
+--------------------------------------------------------------------------------
+4. KNOWN LIMITATIONS
+--------------------------------------------------------------------------------
+
+4.1 Automatic switching (Batch 7 done)
+    - The old ad hoc detector is removed. `ntt_mchkat48` is faithfully
+      ported (2.16) and produces the expected
+      long-start/short/long-stop sequence on transients.
+    - The real A/B after the LONG_START and short fixes is neutral:
+      <= 0,03 dB on segSNR, side and LSD (<= 0,08 dB on HF with
+      hangover 2), no change in peak or clipping. The catastrophic measurements of the previous version
+      (SNR 47 -> 12 dB) came from window mismatches, not from the
+      detector.
+    - The detector remains very conservative: 0 to 5 frames out of 261 on
+      the real excerpts tested, because the tonal veto (`ref > 0.95`)
+      rejects most music attacks. This is the
+      reference behavior.
+    - Switching remains disabled by default. For a perceptual gain
+      on transients at 44,1 kHz, the noise of short frames must first be
+      reduced (side info, bark): currently
+      they localize the attack better but do not reduce the measured
+      pre-echo.
+    - Since Batch 4 (2.15), a transition frame is no longer
+      expensive to analyze; the MDCT no longer dominates encoding time
+      when switching is active.
+
+4.2 Short frames
+    - The old ceiling of ~12,9 dB was an analysis/synthesis mismatch,
+      not a quantization problem. It is fixed by lifting analysis
+      (2.8).
+    - Current state: ~46,8 dB at 44,1 kHz/48 kb/s, ~50 dB at 80 kb/s,
+      ~29,3 dB at 8 kHz/8 kb/s.
+    - At 8 kHz, analysis, LPC and bark are no longer the main
+      limit: the direct transform exceeds 135 dB, and the
+      LPC variants tested are much worse. The ceiling comes from the bit
+      cost of the short frame (88 side-info bits for 8
+      sub-blocks, versus 19 bits in long, out of 512 bits).
+    - The reference LPC does not improve a stationary sine
+      (12,25 dB flat vs 12,07 dB LPC at the time): normal, a sine has
+      no formants. Evaluate LPC on vowels.
+
+4.3 Short-frame alignment
+    - The frame offset is now (frame_size - wsize)/2, with
+      wsize = size/(sub*2), instead of the old nflat.
+    - An impulse test (tests/quality.rs) checks a forced
+      long/start/short/stop sequence at 44,1 kHz: peak at the same position (delta 0)
+      and low pre-echo.
+    - An 8 kHz test validates the generalization of lifting analysis.
+    - The impulse still needs to be generalized to all 9 modes and to the
+      start -> short and short -> stop transitions.
+
+4.4 Medium frames
+    - wtype 8 (ONLY_MEDIUM) is implemented and gives the best
+      results at 8 kHz: analysis, bitstream, bark/gain.
+    - Transitions 4/5/6/7 are written and decodable, but their
+      quality is experimental (~13-20 dB on the transition frame
+      with the FFmpeg decoder). Do not use them in production.
+    - set_auto_medium(true) selects Medium for the entire stream at modes
+      <= 16 kHz / <= 16 kb/s/channel, which avoids transitions.
+    - Long/short auto-switching does not yet produce Medium
+      per frame.
+
+4.5 Long LPC
+    - ONLY_LONG now uses the MDCT power spectrum,
+      lag-window 0.02 and gamma 0.95, like the reference (2.11).
+    - Still not ported: the full sqrt cepstrum + cep2alf and the
+      reflection stability check. The current measured gain is
+      already +2,5 to +12 dB on the multi-tone signal.
+    - START/STOP frames also use LPC from the actually quantized
+      spectrum.
+
+4.6 Perceptual weighting absent
+    - Our quantizer minimizes (bark*lpc)^2 * error^2.
+    - The long branch of ntt_tf_perceptual_model.c was faithfully
+      ported (2.17 f) then rejected: -14 dB segSNR. The formula
+      alone is not enough; the reference's full chain is missing
+      (band preprocessing, gain normalizations,
+      effective bandUpper). To be revisited as a whole, with listening.
+
+4.7 PPC
+    - Comb search implemented, but not the reference's shape VQ
+      quantization (ntt_wvq_pitch), nor the activation condition
+      based on bit budget.
+    - The LPC weight (lpc^-0.1) of the pitch screening is not applied.
+
+4.8 Bit allocation
+    - Fixed allocation derived from the mode.
+    - The reference has fb_categorize / fbc_count_bits / N_CAN_GLOBAL
+      (candidate search, quality) but the VQF bitstream imposes
+      the mode allocation.
+
+4.9 Stereo side / high frequencies
+    - The side channel is encoded independently, with the same budget.
+    - On a dense excerpt, the side has a very low SNR and adds a
+      metallic width/noise.
+
+4.10 Headroom / clipping
+    - No limiter or automatic headroom.
+    - On sources normalized to 0 dBFS, the decoded output can
+      exceed 1.0 and clip in the player.
+
+4.11 128/160 kb/s extensions
+    - The 64 and 80 kb/s/channel modes (128 and 160 kb/s stereo) are
+      not standard VQF and are not decodable by FFmpeg.
+    - Since 2026.1.03, they are specifically tuned: exhaustive long VQ,
+      LPC gamma 0.90 and bark floor 0.40 (see 2.18).
+      The layout remains the stretched 48 kbit/s; a hierarchical
+      "base + refinement" layout was measured then rejected.
+    - The compatibility priority remains standard 80/96 kb/s and
+      44,1 kHz music. Extended modes are an internal quality target,
+      not an interoperability target.
+
+--------------------------------------------------------------------------------
+5. IMPROVEMENT STRATEGIES, BY PRIORITY
+--------------------------------------------------------------------------------
+
+PRIORITY 1 — Residual quality of short frames
+---------------------------------------------------
+Initial goal (SNR > 18-20 dB) reached and exceeded: ~46,8 dB at
+44,1 kHz/48 kb/s, ~50 dB at 80 kb/s, ~29,3 dB at 8 kHz/8 kb/s.
+
+Leads, in order:
+  a) 8 kHz mode
+     - Short remains at ~29,3 dB: the short side info (88 bits) costs
+       too much out of 512 bits.
+     - The Medium frame (wtype 8) is now implemented and gives
+       ~39,6 dB at 8 kHz (steady state ~44-46 dB). This is the path to
+       favor for this mode.
+     - Do not over-optimize the short-path bark/LPC at 8 kHz.
+
+  b) Gain/perceptual weighting for short frames
+     - Study ntt_enc_gain_t and ntt_scale_tf_perceptual_model in
+       refsoft990809/src_tf_enc/.
+     - Adjust the global gain and sub_gains to maximize perceptual SNR,
+       not just to match the RMS amplitude.
+
+  c) Perceptual weighting
+     - Port ntt_tf_perceptual_model.c.
+     - Use the perceptual weight instead of (bark*lpc)^2 in
+       quantize_subvectors.
+     - For short frames, handle sub_gains per sub-block.
+
+  d) Short LPC
+     - Check the order and lag-window per mode.
+     - Test a lower effective order or band expansion
+       (gamma) if the envelopes are too peaky.
+     - Compare with the reference LPC on vowels.
+
+  e) Alignment
+     - Generalize the impulse test to all modes and transitions.
+     - Check the first short frame after LONG_START.
+     - Do not modify last_block_pos of the decoder without an FFmpeg
+       differential: the decoder is already validated against FFmpeg.
+
+PRIORITY 2 — Window decision faithful to mchkat48 (Batch 7, done)
+----------------------------------------------------
+  See 2.16. Faithful port of ntt_mchkat48 + ntt_get_wty, natural
+  lookahead via the 5/8 window, controlled hangover, 16-bit scale,
+  real A/B.
+  Remains, if a more active switching is desired:
+  a) The tonal veto `ref > 0.95` disables the detector on music
+     dominated by bass (< ~2 kHz). Consider a complementary criterion
+     (HF energy, spectral flux) rather than lowering
+     the threshold, which would trigger on sustained notes.
+  b) Reduce the bit cost of short frames at 44,1 kHz (side info
+     bark/gain, see priorities 1 and 5): otherwise, the transient
+     localization gain is cancelled by the
+     quantization noise.
+  c) A/B listening on percussive excerpts, once (b) is improved.
+
+PRIORITY 3 — Long LPC (done, except full cepstrum)
+--------------------------------------------------
+  a) Done: LPC from the MDCT power spectrum + lag-window 0.02
+     + gamma 0.95 for ONLY_LONG (2.11).
+  b) Still optional: full sqrt cepstrum + cep2alf
+     (ntt_alfcep / ntt_cep2alf / ntt_alfref).
+  c) Compare the remaining gain with the current spectral LPC on speech
+     and real music.
+
+PRIORITY 4 — Perceptual weighting for long frames
+------------------------------------------------
+  a) Simple prototype rejected (-4 to -5 dB). Faithful port of the
+     long branch (bandUpper, ratiof/ratiol, smoothing, gammas,
+     normalizations) also rejected: -14,4 dB at 96 kb/s (2.17 f).
+  b) The blocker is no longer the formula but the reference chain:
+     band preprocessing, allocation, gain normalizations and
+     effective bandUpper. To be ported as a whole, then A/B listening.
+  c) Measure HF SNR, segmental SNR and spectral distance,
+     not only overall SNR.
+
+PRIORITY 5 — Full reference PPC (partial)
+-----------------------------------------------
+  a) Done: weight (lpc+0.001)^(-0.1) in the pitch screening (+0,10 to
+     +0,14 dB segSNR, see 2.17 b).
+  b) Remaining: weighted shape VQ was tested and rejected (-0,05 dB).
+     Full ntt_wvq_pitch / ntt_dec_pit_seq remain to be ported.
+  c) Activation conditional on budget has no effect here: the
+     VQF format reserves the PPC fields of long frames, so the shape
+     bits are spent anyway.
+  d) Test per mode, especially bass and low voices, with
+     listening.
+
+PRIORITY 6 — Medium frames (done for wtype 8)
+----------------------------------------------
+  a) wtype 8 (ONLY_MEDIUM): analysis, bitstream and quantization
+     implemented; set_auto_medium(true) enables it for modes
+     <= 16 kHz / <= 16 kb/s/channel.
+  b) Transitions 4/5/6/7 are written but remain experimental:
+     the transition frame is poorly reconstructed by the FFmpeg
+     decoder. To be revisited if per-frame long/medium/short
+     switching is desired.
+  c) Test on real speech/music, especially at 8 and 11 kHz.
+
+PRIORITY 7 — Stereo side and high frequencies
+---------------------------------------------
+  a) Partial: side/HF weighting 1.5/1.5@2 kHz is active in standard
+     44,1 kHz/40 and 48 modes (see 2.19).  It improves side and HF
+     at the cost of ~0,08-0,09 dB segSNR.
+  b) Remaining: per-band side SNR analysis, specific gate/noise floor
+     for near-empty bands, and A/B listening of the weighting.
+  c) Check the mid/side distribution and noise thresholds.
+
+PRIORITY 8 — Headroom and clipping
+-----------------------------------
+  a) Done: `set_input_gain(gain)` and `set_headroom_db(db)` (see 2.19).
+  b) To do: peak_in / peak_out measurements on a larger hot corpus.
+  c) The default level remains unchanged (gain 1.0).
+
+PRIORITY 9 — Performance and SIMD
+--------------------------------
+  Done (Batch 1 + Batch 2 + Batch 3 + Batch 4, see 2.13, 2.14 and 2.15):
+     - VQ: cached division plan, f32 codebooks, buffers
+       reused, 48-candidate/sign prescreening (N_CAN-like).
+     - LPC: rotation recurrences for autocorrelation and
+       LPC->LSF, instead of libm calls per bin/coefficient.
+     - PPC: position table per period and precomputed gains.
+     - Transitions: windows and buffers reused.
+     - Result: ~1,6-1,7x wall time at 40/48/64/80 kb/s/channel.
+  Remaining:
+  a) (Batch 4, done, see 2.15) LONG_START / LONG_STOP / LONG_MEDIUM no
+     longer go through the naive MDCT: `FastMdct` (folding + Dct4/FFT)
+     gives the same result to ~1,7e-8, ~3700x faster.
+     Short and Medium frames already used Dct4.
+  b) Continue reducing per-frame allocations (spectra,
+     LPC, bark, long blocks).
+  c) Test -C target-cpu=native and, if useful, an explicit SIMD
+     version for VQ.
+  d) Evaluate an adaptive prescreening threshold based on bitrate.
+
+PRIORITY 10 — Validation / compliance
+-------------------------------------
+  a) Compare decoding with FFmpeg (already done for the decoder).
+  b) Use refsoft990809 (MPEG-4 sources) and the local NTT SDK:
+       /home/tems/Sources/vqf/exec/libtvqe.a (32-bit)
+       /home/tems/Sources/vqf/exec/TestEnc (32-bit ELF)
+     Note: IA32 emulation is disabled on this machine, so
+     TestEnc cannot be run directly.
+  c) If possible, generate reference files with the NTT encoder
+     on a 32-bit/Windows machine and compare the bitstreams.
+  d) Add non-regression tests on real excerpts.
+
+--------------------------------------------------------------------------------
+6. TEST COMMANDS
+--------------------------------------------------------------------------------
+
+  cargo test
+  cargo test --release --lib -- --ignored
+  cargo clippy --all-targets
+  cargo doc --no-deps
+
+  Specific tests:
+    cargo test --lib short_frames_round_trip
+    cargo test --lib all_window_paths_stay_finite
+    cargo test --lib fast_mdct
+    cargo test --lib attack
+    cargo test --lib window_selector
+    cargo test --test quality
+    cargo test --lib all_modes_all_window_paths --release -- --ignored
+
+  Examples:
+    cargo run --release --example vqf_validate -- \
+        in.f32 out.vqf decoded.f32 48 auto hangover=2
+    cargo run --release --example tone2vqf -- /tmp/tone.vqf
+    cargo run --release --example vqf2wav -- /tmp/tone.vqf /tmp/tone.wav
+    cargo run --release --example dump_f32 -- /tmp/tone.vqf /tmp/tone.f32
+
+  Real-music validation:
+    python3 tools/validate_encoder.py --out /tmp/opencode/vqf-validation \
+        --duration 15 --positions 0.35,0.65 --bitrates 40,48,64,80 --wav
+    # CSV: /tmp/opencode/vqf-validation/report.csv
+    # WAV: /tmp/opencode/vqf-validation/wav/
+
+  Long-only quality (Batch 5):
+    cargo build --release --example vqf_validate
+    python3 tools/validate_long_quality.py baseline --bitrates 40,48,64,80
+    # ... modify the encoder ...
+    python3 tools/validate_long_quality.py after --bitrates 40,48,64,80
+    python3 tools/validate_long_quality.py --compare baseline after
+    # JSON and decoded output: /tmp/opencode/vqf-long-quality/
+
+--------------------------------------------------------------------------------
+7. CURRENT EXPERIMENTAL API
+--------------------------------------------------------------------------------
+
+  VqfEncoder::set_force_short_frames(bool)
+      Forces all frames into EIGHT_SHORT_SEQUENCE.
+      Short analysis (lifting) is validated; automatic mchkat48
+      switching is now implemented (2.16), but remains disabled
+      by default.
+      Default false.
+
+  VqfEncoder::set_force_medium_frames(bool)
+      Forces all frames into ONLY_MEDIUM (wtype 8).
+      Recommended for testing 8 kHz/8 kb/s; disables force_short.
+
+  VqfEncoder::set_auto_medium(bool)
+      Enables automatic Medium selection for modes
+      <= 16 kHz and <= 16 kb/s/channel. The stream is then entirely
+      Medium (no transition), which is the recommended path
+      at 8 kHz.
+
+  VqfEncoder::set_forced_wtypes(Vec<u8>)
+      Forces a sequence of wtypes 0..8, including Medium
+      transitions 4/5/6/7. These transitions remain experimental.
+
+  VqfEncoder::set_auto_window_switching(bool)
+      Enables the mchkat48 detector (2.16) + WindowSelector.
+      Faithful to the reference and with no measured regression, but rarely
+      active on music (tonal veto); default false.
+
+  VqfEncoder::set_window_hangover(u8)
+      Adds n short frames after a detected attack. 0 = reference.
+      Experimental.
+
+  VqfEncoder::set_input_gain(gain)
+      Applies a static gain before encoding. Default 1.0.
+      `set_headroom_db(db)` is a shortcut. Useful to avoid decoded
+      peaks > 1.0 on hot sources; the level is not restored
+      at decoding.
+
+  VqfEncoder::set_perceptual_weights(side_weight, hf_weight, hf_start_hz)
+      Experimental weighting for long frames: side factor and
+      HF factor above hf_start_hz. Default 1.0/1.0. Enabled by default
+      at 1.5/1.5 above 2 kHz for standard 44,1 kHz/40 and 48 modes.
+
+  VqfEncoder::window_types() -> &[u8]
+      Windows chosen for the last encoded stream (0 long, 1 start,
+      2 short, 3 stop, 4..8 Medium). Useful for A/B.
+
+--------------------------------------------------------------------------------
+8. REFERENCES
+--------------------------------------------------------------------------------
+
+  refsoft990809.tgz
+      MPEG-4 Audio Reference Software (08/99)
+      Extraction: /tmp/opencode/refsoft/v1refsoft990809
+      Key files:
+        src_tf_enc/ntt_tf_pre_process.c   (mchkat48, get_wty)
+        src_tf_enc/ntt_tf_proc_spectrum.c  (LPC, PPC, bark, gain)
+        src_tf_enc/ntt_scale_coder.c      (reference LPC)
+        src_tf_enc/ntt_tf_perceptual_model.c
+        src_tf/imdct.c                    (buffer2freq)
+        src_tf/ntt_TfInit.c               (cos_TT, tables)
+
+  Local NTT VQF SDK:
+      /home/tems/Sources/vqf/
+      - Manual/
+      - TestEnc/ (wrapper, tvqenc.h)
+      - exec/libtvqe.a (reference encoder, 32-bit objects)
+      - exec/TestEnc (32-bit ELF)
+      - exec/libtvqd.a, TestDec
+
+  Local FFmpeg:
+      /home/tems/Sources/FFmpeg/libavcodec/twinvq*.c
+      /home/tems/Sources/FFmpeg/libavformat/vqf.c
+
+--------------------------------------------------------------------------------
+9. LICENSE / ATTRIBUTION
+--------------------------------------------------------------------------------
+
+  The crate is LGPL-2.1-or-later (derived from FFmpeg).
+  The refsoft990809 sources have an ISO/MPEG-4 copyright with a usage
+  license for MPEG-4-compliant products.
+  The NTT VQF libraries are copyright NTT.
+
+  To stay clean:
+    - reimplement the algorithms in Rust from the descriptions;
+    - do not copy C code verbatim;
+    - keep the attributions and provenance notices;
+    - check MPEG-4 Audio / TwinVQ patents before distribution.
+
+--------------------------------------------------------------------------------
+10. CONCRETE NEXT ACTIONS
+--------------------------------------------------------------------------------
+
+10.1 BATCH ROADMAP
+
+  Batch 1 — VQ (done, see 2.13)
+  Batch 2 — LPC (done, see 2.13)
+  Batch 3 — PPC/gain + transition buffers (done, see 2.14)
+  Batch 4 — Fast MDCT for transitions (done, see 2.15)
+      `FastMdct` replaces the naive O(N^2) MDCT of LONG_START,
+      LONG_STOP and LONG_MEDIUM with folding + Dct4/FFT.
+      The technical prerequisite for Batch 7 is removed.
+  Batch 5 — 44,1 kHz 80/96 quality (done, except perceptual weight)
+      Gain requantization after VQ, weighted PPC and long bark floor:
+      +0,23 to +0,28 dB segSNR and +0,29 to +0,57 dB SNR
+      depending on bitrate (2.17). Long bark history and faithful perceptual
+      weight measured then rejected. Remaining: full perceptual chain
+      + listening, full PPC shape VQ, post-VQ gain for
+      short/Medium frames.
+  Batch 6 — 128/160 validation (partial, see 2.18)
+      Specific settings validated on 4 44,1 kHz FLAC files, 8 s excerpts,
+      long-only, internal decoder. Broader validation remains
+      (more tracks, mono, A/B listening); no FFmpeg reference.
+  Batch 7 — mchkat48 switching (done, see 2.16)
+      Faithful port of ntt_mchkat48 + ntt_get_wty, natural lookahead,
+      controlled hangover, 16-bit scale, real A/B.
+      Result: safe switching with no regression, but rarely active on
+      music because of the tonal veto. Disabled by default.
+      To go further: see PRIORITY 2 (HF criterion, cost of
+      short frames).
+
+  Logical order after real tests:
+    - 80/96 and 128/160 quality (Batches 5 and 6) remains the priority;
+    - switching (Batch 7) is in place but first requires less
+      costly short frames to become a perceptual gain.
+
+  1. Test Medium and set_auto_medium on real samples,
+     especially 8 and 11 kHz.
+  2. Generalize the impulse test to all 9 modes and to transitions.
+  3. Revisit Medium transitions 4/5/6/7: the bitstream is written
+     but the FFmpeg reconstruction of the transition frame is
+     poor (~13-20 dB). Either analysis by synthesis or
+     another window sequence is needed.
+  4. (Done, Batch 7) mchkat48 faithfully ported + lookahead (2.16).
+  5. (Done, Batch 7) A/B auto vs long after the
+     LONG_START/short fixes: neutral (<= 0,03 dB) on real music.
+  6. (Batch 5) Done: post-VQ gain, weighted PPC, bark floor (2.17).
+     The faithful perceptual weight was measured: -14 dB, rejected. Revisit
+     the full chain (bands, gain, normalizations) + listening if
+     perceptual weighting is desired.
+  7. Extend real long LPC validation: more tracks, more
+     excerpts, and A/B listening at 128/160 (LSD is mixed there).
+  8. Add optional headroom if the clipping problem persists.
+  9. (Done) Batches 1-4, 5 and 7: VQ, LPC, PPC/transitions, fast MDCT
+     for transitions, mchkat48 switching, 44,1 kHz long quality
+     (2.13 to 2.17). Next batch: broader 128/160 validation, then the
+     full perceptual chain. See 10.1.
+ 10. 44,1 kHz quality priority (Batch 5, 80 % done): +0,23 to +0,28 dB
+     segSNR at 80/96/128/160. Remains the full perceptual weighting
+     and post-VQ gain for short/Medium frames.
+ 11. Validate extended 64/80 kb/s/channel modes (128/160 stereo) with
+     the internal decoder and listening, without an FFmpeg reference.
+
+================================================================================
+End of document.
+================================================================================

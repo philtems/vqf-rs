@@ -1,0 +1,10 @@
+prefix=${pcfiledir}/../..
+exec_prefix=${prefix}
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: twinvq
+Description: Pure Rust VQF (TwinVQ) encoder and decoder
+Version: 2026.1.4
+Libs: -L${libdir} -ltwinvq
+Cflags: -I${includedir}

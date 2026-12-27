@@ -1,0 +1,9 @@
+(function() {
+    const implementors = Object.fromEntries([["twinvq",[["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/marker/trait.Copy.html\" title=\"trait core::marker::Copy\">Copy</a> for <a class=\"enum\" href=\"twinvq/enum.DecodeStatus.html\" title=\"enum twinvq::DecodeStatus\">DecodeStatus</a>",0],["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/marker/trait.Copy.html\" title=\"trait core::marker::Copy\">Copy</a> for <a class=\"enum\" href=\"twinvq/enum.EncodePhase.html\" title=\"enum twinvq::EncodePhase\">EncodePhase</a>",0],["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/marker/trait.Copy.html\" title=\"trait core::marker::Copy\">Copy</a> for <a class=\"struct\" href=\"twinvq/struct.EncodeProgress.html\" title=\"struct twinvq::EncodeProgress\">EncodeProgress</a>",0],["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/marker/trait.Copy.html\" title=\"trait core::marker::Copy\">Copy</a> for <a class=\"struct\" href=\"twinvq/struct.TwinVqConfig.html\" title=\"struct twinvq::TwinVqConfig\">TwinVqConfig</a>",0],["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/marker/trait.Copy.html\" title=\"trait core::marker::Copy\">Copy</a> for <a class=\"struct\" href=\"twinvq/struct.VqfEncoderConfig.html\" title=\"struct twinvq::VqfEncoderConfig\">VqfEncoderConfig</a>",0]]]]);
+    if (window.register_implementors) {
+        window.register_implementors(implementors);
+    } else {
+        window.pending_implementors = implementors;
+    }
+})()
+//{"start":59,"fragment_lengths":[1340]}
